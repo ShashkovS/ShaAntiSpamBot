@@ -1,12 +1,15 @@
 import asyncio
-from aiohttp import web
+from html import escape
 import re
+import unicodedata
+
+from aiohttp import web
 
 from aiogram.webhook.aiohttp_server import setup_application, SimpleRequestHandler
 from aiogram.client.default import DefaultBotProperties
 from aiogram import Bot, Dispatcher, types, Router
 from aiogram.filters import Command
-from aiogram.enums import ChatType, ParseMode
+from aiogram.enums import ChatType, MessageEntityType, ParseMode
 from aiogram.enums.chat_member_status import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 
@@ -33,6 +36,33 @@ SOME_TYPICAL_SPAM = re.compile(
     flags=re.IGNORECASE | re.UNICODE  # Добавлен флаг UNICODE для лучшей работы с кириллицей
 )
 BOT_LINK_PATTERN = re.compile(r"(?:t\.me/|\B@)(\w+(?:_bot|bot))\b", re.IGNORECASE | re.UNICODE | re.DOTALL)
+MAX_HAN_SPAM_LENGTH = 120
+HAN_SPAM_REASON = "короткое сообщение из иероглифов"
+
+
+def is_short_han_spam(text: str | None, entities: list[types.MessageEntity] | None = None) -> bool:
+    if not text:
+        return False
+
+    # Telegram задаёт границы ссылок в кодовых единицах UTF-16.
+    links = [entity for entity in entities or () if entity.type in (MessageEntityType.URL, MessageEntityType.MENTION)]
+    if links:
+        encoded = bytearray(text, "utf-16-le")
+        for link in sorted(links, key=lambda entity: entity.offset, reverse=True):
+            del encoded[2 * link.offset:2 * (link.offset + link.length)]
+        text = encoded.decode("utf-16-le")
+
+    text = text.strip()
+    if not 1 <= len(text) <= MAX_HAN_SPAM_LENGTH:
+        return False
+
+    has_ideograph = False
+    for char in text:
+        if unicodedata.name(char, "").startswith(("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")):
+            has_ideograph = True
+        elif not (char.isdecimal() or char.isspace() or unicodedata.category(char).startswith("P")):
+            return False
+    return has_ideograph
 
 
 @router.message(Command("start"))
@@ -114,20 +144,77 @@ async def run_tg_bot_in_polling_mode():
 member_status_cache = {}
 
 
+async def remove_spam(message: types.Message, bot: Bot, sender: types.User | types.Chat,
+                      reasons: list[str], *, ban: bool):
+    chat = message.chat
+    if isinstance(sender, types.User):
+        sender_label = f"Пользователь {sender.mention_html()} (ID: {sender.id})"
+    else:
+        sender_label = f"Канал {escape(sender.title or str(sender.id))} (ID: {sender.id})"
+    report = [f"{sender_label}, чат {escape(chat.title or str(chat.id))} (ID: {chat.id}).",
+              f"Причина: {', '.join(reasons)}."]
+
+    try:
+        await bot.forward_message(chat_id=config.exceptions_channel, from_chat_id=chat.id,
+                                  message_id=message.message_id, disable_notification=True)
+    except TelegramAPIError as error:
+        logger.warning("Failed to forward message %s from %s: %s", message.message_id, chat.id, error)
+        report.append(f"Не удалось переслать исходное сообщение: {escape(error.message)}")
+
+    if ban:
+        try:
+            if isinstance(sender, types.Chat):
+                await bot.ban_chat_sender_chat(chat_id=chat.id, sender_chat_id=sender.id)
+            else:
+                await bot.ban_chat_member(chat_id=chat.id, user_id=sender.id)
+            report.append("Отправитель ЗАБАНЕН.")
+        except TelegramAPIError as error:
+            logger.error("Failed to ban sender %s in %s: %s", sender.id, chat.id, error)
+            report.append(f"Не удалось забанить отправителя: {escape(error.message)}")
+
+    try:
+        await message.delete()
+        report.append("Сообщение УДАЛЕНО.")
+    except TelegramAPIError as error:
+        logger.warning("Failed to delete message %s in %s: %s", message.message_id, chat.id, error)
+        report.append(f"Не удалось удалить исходное сообщение: {escape(error.message)}")
+
+    logger.info("Moderation in %s for sender %s: %s", chat.id, sender.id, " ".join(report[1:]))
+    await post_logging_message("\n".join(report))
+
+
 @router.message()
 @router.channel_post()
 async def group_message_handler(message: types.Message, bot: Bot):
     """
-    Обрабатывает сообщения в группах и супергруппах для борьбы со спамом.
+    Обрабатывает сообщения групп, супергрупп и каналов.
     """
     user = message.from_user
     chat = message.chat
 
+    log_channel = str(config.exceptions_channel).lower()
+    short_han_spam = (
+        chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL)
+        and str(chat.id) != log_channel
+        and not (chat.username and f"@{chat.username.lower()}" == log_channel)
+        and is_short_han_spam(message.text or message.caption,
+                              message.entities if message.text else message.caption_entities)
+    )
+    sender_chat = message.sender_chat
+    if sender_chat is None and user is None and chat.type == ChatType.CHANNEL:
+        sender_chat = chat
+    if short_han_spam and sender_chat and (user is None or chat.type != ChatType.CHANNEL):
+        if sender_chat.id == chat.id and chat.type != ChatType.CHANNEL:
+            return  # Анонимный администратор группы.
+        ban_channel = (
+            sender_chat.id != chat.id
+            and not message.is_automatic_forward
+            and chat.type in (ChatType.SUPERGROUP, ChatType.CHANNEL)
+        )
+        await remove_spam(message, bot, sender_chat, [HAN_SPAM_REASON], ban=ban_channel)
+        return
+
     if not user:
-        # Сообщение от канала от имени чата или анонимного админа.
-        # Можно добавить специфическую логику, если нужно, но пока игнорируем.
-        # GroupAnonymousBot имеет id 1087968824, можно проверять его, если нужно.
-        # logger.debug(f"Message from channel or anonymous admin in chat {chat.id}")
         return
 
     # 1. Проверка на админа группы
@@ -158,9 +245,9 @@ async def group_message_handler(message: types.Message, bot: Bot):
         return  # Завершаем обработку
 
     # --- Инициализация флагов и сбор текста ---
-    delete_message_flag = False
-    ban_user_flag = False
-    reasons = []  # Список причин для логгирования
+    delete_message_flag = short_han_spam
+    ban_user_flag = short_han_spam
+    reasons = [HAN_SPAM_REASON] if short_han_spam else []
 
     # 3. Проверка на кнопки (inline keyboard)
     if message.reply_markup and isinstance(message.reply_markup, types.InlineKeyboardMarkup):
@@ -215,91 +302,5 @@ async def group_message_handler(message: types.Message, bot: Bot):
     if found_external_bot:
         reasons.append("ссылка на другого бота")
 
-    # --- Выполнение действий ---
-    action_log_message = None
-
-    if ban_user_flag:  # Бан приоритетнее простого удаления
-        action_log_message = (
-            f"Пользователь {message.from_user.mention_html()} (ID: {user.id}) "
-            f"ЗАБАНЕН в чате {message.chat.title} (ID: {chat.id}).\n"
-            f"Причина: {', '.join(reasons)}."
-        )
-        try:
-            # Сначала пересылаем сообщение для анализа
-            await bot.forward_message(
-                chat_id=config.exceptions_channel,
-                from_chat_id=chat.id,
-                message_id=message.message_id,
-                disable_notification=True  # Чтобы не спамить в лог-канал
-            )
-        except TelegramAPIError as e:
-            logger.error(f"Failed to forward message {message.message_id} from {chat.id} before ban: {e}")
-            action_log_message += f"\nНЕ УДАЛОСЬ переслать исходное сообщение: {e.message}"
-
-        try:
-            # Баним пользователя
-            await bot.ban_chat_member(chat_id=chat.id,
-                                      user_id=user.id)  # revoke_messages=True - можно добавить для удаления всех сообщений
-            logger.info(f"Banned user {user.id} in chat {chat.id}. Reason: {', '.join(reasons)}")
-            # Удаляем исходное сообщение после успешного бана
-            try:
-                await message.delete()
-            except TelegramAPIError as e_del:
-                logger.warning(
-                    f"Failed to delete message {message.message_id} after banning user {user.id} in {chat.id}: {e_del}")
-                action_log_message += f"\nНе удалось удалить исходное сообщение после бана: {e_del.message}"
-
-        except TelegramAPIError as e_ban:
-            logger.error(f"Failed to ban user {user.id} in chat {chat.id}: {e_ban}")
-            action_log_message = (
-                f"НЕ УДАЛОСЬ забанить пользователя {message.from_user.mention_html()} (ID: {user.id}) "
-                f"в чате {message.chat.title} (ID: {chat.id}).\n"
-                f"Причина: {', '.join(reasons)}.\nОшибка: {e_ban.message}"
-            )
-            # Попытка удалить сообщение, даже если бан не удался (если флаг был)
-            if delete_message_flag:
-                try:
-                    await message.delete()
-                    action_log_message += "\nИсходное сообщение УДАЛЕНО."
-                except TelegramAPIError as e_del:
-                    logger.warning(
-                        f"Failed to delete message {message.message_id} after failed ban attempt for user {user.id} in {chat.id}: {e_del}")
-                    action_log_message += "\nИсходное сообщение удалить НЕ УДАЛОСЬ."
-
-    elif delete_message_flag:  # Только удаление (без бана)
-        action_log_message = (
-            f"Сообщение от {message.from_user.mention_html()} (ID: {user.id}) "
-            f"УДАЛЕНО в чате {message.chat.title} (ID: {chat.id}).\n"
-            f"Причина: {', '.join(reasons)}."
-        )
-        try:
-            # Сначала пересылаем
-            await bot.forward_message(
-                chat_id=config.exceptions_channel,
-                from_chat_id=chat.id,
-                message_id=message.message_id,
-                disable_notification=True
-            )
-        except TelegramAPIError as e:
-            logger.error(f"Failed to forward message {message.message_id} from {chat.id} before delete: {e}")
-            action_log_message += f"\nНЕ УДАЛОСЬ переслать исходное сообщение: {e.message}"
-
-        try:
-            # Удаляем
-            await message.delete()
-            logger.info(
-                f"Deleted message {message.message_id} from {user.id} in chat {chat.id}. Reason: {', '.join(reasons)}")
-        except TelegramAPIError as e_del:
-            logger.error(f"Failed to delete message {message.message_id} from {user.id} in chat {chat.id}: {e_del}")
-            action_log_message = (
-                f"НЕ УДАЛОСЬ удалить сообщение от {message.from_user.mention_html()} (ID: {user.id}) "
-                f"в чате {message.chat.title} (ID: {chat.id}).\n"
-                f"Причина: {', '.join(reasons)}.\nОшибка: {e_del.message}"
-            )
-
-    # Отправляем итоговое сообщение в лог-канал, если было какое-то действие
-    if action_log_message:
-        # Используем вашу функцию для отправки логов
-        # Убедитесь, что post_logging_message доступна в этой области видимости
-        # и обрабатывает возможные ошибки отправки сама
-        await post_logging_message(action_log_message)
+    if delete_message_flag:
+        await remove_spam(message, bot, user, reasons, ban=ban_user_flag)
